@@ -120,8 +120,7 @@ class TestPdfDecoderProcessor(IsolatedAsyncioTestCase):
             'taskgroup': AsyncMock()
         }
 
-        # PdfReader raises on invalid PDF content
-        mock_pdf_reader_class.side_effect = Exception("not a valid PDF file")
+        # Invalid content is rejected before PdfReader is reached.
 
         processor = Processor(**config)
 
