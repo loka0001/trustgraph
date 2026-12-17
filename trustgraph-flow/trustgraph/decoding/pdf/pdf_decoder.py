@@ -31,6 +31,9 @@ class Processor(DocumentDecoderBase):
 
     def decode_pages(self, blob, mime_type=None):
 
+        if not blob.startswith(b'%PDF-'):
+            raise ValueError('Invalid PDF header: expected %PDF-')
+
         temp_path = None
         try:
             with tempfile.NamedTemporaryFile(delete=False, suffix='.pdf') as fp:
