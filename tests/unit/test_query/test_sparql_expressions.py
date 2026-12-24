@@ -381,6 +381,27 @@ class TestBuiltinFunctions:
         assert result.type == LITERAL
         assert result.value == ""
 
+    @pytest.mark.parametrize("start,length,expected", [
+        (0, 3, "ab"),
+        (-1, 4, "ab"),
+        (-5, 3, ""),
+        (0, None, "abcdef"),
+        (5, 10, "ef"),
+        (9, 2, ""),
+        (1.5, 2.6, "bcd"),
+    ])
+    def test_substr_counts_positions_from_one(self, start, length, expected):
+        from rdflib.term import Variable
+        from rdflib import Literal
+        expr = self._make_builtin(
+            "SUBSTR",
+            arg=Variable("x"),
+            start=Literal(start),
+            length=None if length is None else Literal(length),
+        )
+        result = evaluate_expression(expr, {"x": lit("abcdef")})
+        assert result.value == expected
+
     def test_year(self):
         from rdflib.term import Variable
         expr = self._make_builtin("YEAR", arg=Variable("x"))
