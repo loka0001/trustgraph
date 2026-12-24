@@ -461,7 +461,7 @@ def _eval_builtin(name, node, solution):
         val = _to_numeric(evaluate_expression(node.arg, solution))
         if val is None:
             return None
-        return round(val)
+        return _round_half_up(val)
 
     if builtin == "STRBEFORE":
         string = _to_string(evaluate_expression(node.arg1, solution))
@@ -515,14 +515,14 @@ def _eval_builtin(name, node, solution):
         start = _to_numeric(evaluate_expression(node.start, solution))
         if start is None:
             return None
-        start_idx = max(int(start) - 1, 0)
+        # Positions count from 1. A start below 1 uses up part of the length.
+        first = _round_half_up(start)
+        start_idx = max(first - 1, 0)
         if hasattr(node, "length") and node.length is not None:
             length = _to_numeric(evaluate_expression(node.length, solution))
             if length is None:
                 return None
-            if length <= 0:
-                return Term(type=LITERAL, value="")
-            end_idx = max(start_idx, start_idx + int(length))
+            end_idx = max(first - 1 + _round_half_up(length), start_idx)
             return Term(type=LITERAL, value=string[start_idx:end_idx])
         return Term(type=LITERAL, value=string[start_idx:])
 
@@ -659,6 +659,17 @@ def _eval_in(node, solution):
 
 
 # --- Value conversion helpers ---
+
+def _round_half_up(val):
+    """
+    Round to the nearest integer, and a half towards positive infinity.
+
+    SPARQL uses XPath fn:round. Python's round() goes to the even
+    neighbour instead: round(2.5) is 2.
+    """
+    floor = math.floor(val)
+    return floor + 1 if val - floor >= 0.5 else floor
+
 
 def _effective_boolean(val):
     """Convert a value to its effective boolean value (EBV)."""
