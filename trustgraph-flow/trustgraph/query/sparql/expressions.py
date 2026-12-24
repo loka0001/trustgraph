@@ -26,9 +26,17 @@ logger = logging.getLogger(__name__)
 
 _exists_callback_var = ContextVar("_exists_callback", default=None)
 
+_XSD = "http://www.w3.org/2001/XMLSchema#"
+
+_BOOLEAN_LEXICAL = {"true": True, "1": True, "false": False, "0": False}
+
 _EXPONENT_DATATYPES = (
     "http://www.w3.org/2001/XMLSchema#double",
     "http://www.w3.org/2001/XMLSchema#float",
+)
+
+_NUMERIC_DATATYPES = (
+    _XSD + "integer", _XSD + "decimal", _XSD + "double", _XSD + "float",
 )
 
 
@@ -205,8 +213,7 @@ def _eval_relational(node, solution):
     if left is None or right is None:
         return False
 
-    left_cmp = _comparable_value(left)
-    right_cmp = _comparable_value(right)
+    left_cmp, right_cmp = _comparable_pair(left, right)
 
     ops = {
         "=": operator.eq, "==": operator.eq,
@@ -221,7 +228,7 @@ def _eval_relational(node, solution):
         items = node.other if isinstance(node.other, list) else [node.other]
         for item in items:
             other_val = evaluate_expression(item, solution)
-            if _comparable_value(left) == _comparable_value(other_val):
+            if _values_equal(left, other_val):
                 return True
         return False
 
@@ -229,7 +236,7 @@ def _eval_relational(node, solution):
         items = node.other if isinstance(node.other, list) else [node.other]
         for item in items:
             other_val = evaluate_expression(item, solution)
-            if _comparable_value(left) == _comparable_value(other_val):
+            if _values_equal(left, other_val):
                 return False
         return True
 
@@ -642,7 +649,7 @@ def _eval_function(node, solution):
     elif iri == xsd + "string":
         return Term(type=LITERAL, value=_to_string(args[0]))
     elif iri == xsd + "boolean":
-        return _effective_boolean(args[0])
+        return _cast_boolean(args[0])
 
     logger.warning(f"Unsupported function: {iri}")
     return None
@@ -653,7 +660,7 @@ def _eval_in(node, solution):
     val = evaluate_expression(node.expr, solution)
     for item in node.other:
         other = evaluate_expression(item, solution)
-        if _comparable_value(val) == _comparable_value(other):
+        if _values_equal(val, other):
             return True
     return False
 
@@ -675,12 +682,7 @@ def _effective_boolean(val):
             v = val.value
             if val.datatype == "http://www.w3.org/2001/XMLSchema#boolean":
                 return v.lower() in ("true", "1")
-            if val.datatype in (
-                "http://www.w3.org/2001/XMLSchema#integer",
-                "http://www.w3.org/2001/XMLSchema#decimal",
-                "http://www.w3.org/2001/XMLSchema#double",
-                "http://www.w3.org/2001/XMLSchema#float",
-            ):
+            if val.datatype in _NUMERIC_DATATYPES:
                 try:
                     return float(v) != 0
                 except ValueError:
@@ -690,10 +692,37 @@ def _effective_boolean(val):
     return bool(val)
 
 
+def _cast_boolean(val):
+    """
+    Apply the xsd:boolean constructor; None when the cast is an error.
+
+    This is not the effective boolean value: the string "false" casts to
+    false, although a non-empty string is true in a FILTER.
+    """
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, Term) and val.type != LITERAL:
+        return None
+    text = _to_string(val).strip()
+    if text in _BOOLEAN_LEXICAL:
+        return _BOOLEAN_LEXICAL[text]
+    if isinstance(val, (int, float)) or (
+        isinstance(val, Term) and val.datatype in _NUMERIC_DATATYPES
+    ):
+        try:
+            num = float(text)
+        except ValueError:
+            return None
+        return num != 0 and not math.isnan(num)
+    return None
+
+
 def _to_string(val):
     """Convert a value to a string."""
     if val is None:
         return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
     if isinstance(val, str):
         return val
     if isinstance(val, Term):
@@ -752,6 +781,73 @@ def _to_datetime(val):
     except ValueError:
         pass
     return None
+
+
+def _as_boolean(val):
+    """
+    The value of a boolean, or None when val is not one.
+
+    An untyped "true" or "false" counts, as untyped numbers do elsewhere.
+    """
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, Term) and val.type == LITERAL and not val.language:
+        if val.datatype == _XSD + "boolean":
+            return _BOOLEAN_LEXICAL.get(val.value.strip())
+        if not val.datatype and val.value in ("true", "false"):
+            return val.value == "true"
+    return None
+
+
+def _is_boolean(val):
+    return isinstance(val, bool) or (
+        isinstance(val, Term) and val.type == LITERAL
+        and val.datatype == _XSD + "boolean"
+    )
+
+
+def _as_instant(val):
+    """
+    The point in time of an xsd:dateTime literal, or None.
+
+    A dateTime without a timezone is read as UTC.
+    """
+    if not (
+        isinstance(val, Term) and val.type == LITERAL
+        and val.datatype == _XSD + "dateTime"
+    ):
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f"):
+        for zone in ("", "%z"):
+            try:
+                parsed = datetime.strptime(val.value.strip(), fmt + zone)
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+    return None
+
+
+def _comparable_pair(left, right):
+    """
+    Convert two values to forms that can be compared with each other.
+
+    Booleans and dateTimes have several spellings for one value, so they
+    are compared by value when both sides can be read that way.
+    """
+    if _is_boolean(left) or _is_boolean(right):
+        pair = _as_boolean(left), _as_boolean(right)
+    else:
+        pair = _as_instant(left), _as_instant(right)
+    if None not in pair:
+        return pair
+    return _comparable_value(left), _comparable_value(right)
+
+
+def _values_equal(left, right):
+    left_cmp, right_cmp = _comparable_pair(left, right)
+    return left_cmp == right_cmp
 
 
 def _comparable_value(val):

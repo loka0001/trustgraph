@@ -8,6 +8,7 @@ from trustgraph.query.sparql.expressions import (
     evaluate_expression, _effective_boolean, _to_string, _to_numeric,
     _comparable_value,
 )
+from trustgraph.query.sparql.parser import parse_sparql
 
 
 # --- Helpers ---
@@ -108,6 +109,80 @@ class TestRelationalExpressions:
         from rdflib import Literal
         expr = self._make_relational(Variable("x"), "=", Literal("a"))
         assert evaluate_expression(expr, {}) is False
+
+
+class TestCompareByValue:
+    """Booleans and dateTimes are compared by value, not by spelling."""
+
+    def _eval(self, expression, **solution):
+        query = parse_sparql(
+            f"PREFIX xsd: <{XSD}> "
+            f"SELECT ?r WHERE {{ BIND({expression} AS ?r) }}"
+        )
+        node = query.algebra
+        while node.name != "Extend":
+            node = node.p
+        return evaluate_expression(node.expr, solution)
+
+    @pytest.mark.parametrize("expression,expected", [
+        ("BOUND(?missing) = false", True),
+        ("BOUND(?missing) != true", True),
+        ("(1 < 2) = true", True),
+        ("(1 > 2) = true", False),
+        ('"1"^^xsd:boolean = true', True),
+        ('"0"^^xsd:boolean = false', True),
+        ("false < true", True),
+        ("BOUND(?missing) IN (false)", True),
+        ("false NOT IN (BOUND(?missing))", False),
+        ("true = 1", False),
+    ])
+    def test_booleans(self, expression, expected):
+        assert self._eval(expression) is expected
+
+    def test_untyped_boolean_text(self):
+        assert self._eval("?x = true", x=lit("true")) is True
+        assert self._eval("?x = false", x=lit("true")) is False
+        assert self._eval("?x = true", x=lit("yes")) is False
+
+    @pytest.mark.parametrize("left,op,right,expected", [
+        ("2024-01-01T00:00:00Z", "=", "2024-01-01T02:00:00+02:00", True),
+        ("2024-01-01T01:00:00Z", "<", "2024-01-01T02:00:00+02:00", False),
+        ("2024-01-01T01:00:00Z", ">", "2024-01-01T02:00:00+02:00", True),
+        ("2024-01-01T00:00:00Z", "=", "2024-01-01T00:00:00.0Z", True),
+        ("2024-01-01T00:00:00", "=", "2024-01-01T00:00:00Z", True),
+        ("2024-01-01T00:00:00.5Z", ">", "2024-01-01T00:00:00Z", True),
+        ("not a date", "=", "not a date", True),
+    ])
+    def test_datetimes(self, left, op, right, expected):
+        assert self._eval(
+            f'"{left}"^^xsd:dateTime {op} "{right}"^^xsd:dateTime'
+        ) is expected
+
+    def test_datetime_against_untyped_text(self):
+        x = lit("2024-03-15T10:00:00Z", datatype=XSD + "dateTime")
+        assert self._eval('?x >= "2024-03-15"', x=x) is True
+        assert self._eval('?x < "2024-03-15"', x=x) is False
+
+    @pytest.mark.parametrize("expression,expected", [
+        ('xsd:boolean("false")', False),
+        ('xsd:boolean("0")', False),
+        ('xsd:boolean("true")', True),
+        ('xsd:boolean("1")', True),
+        ("xsd:boolean(0)", False),
+        ("xsd:boolean(2.5)", True),
+        ("xsd:boolean(1 = 1)", True),
+        ('xsd:boolean("NaN"^^xsd:double)', False),
+        ('xsd:boolean("yes")', None),
+        ('xsd:boolean("")', None),
+        ("xsd:boolean(<http://example.com/a>)", None),
+        ("xsd:boolean(?missing)", None),
+    ])
+    def test_cast_to_boolean(self, expression, expected):
+        assert self._eval(expression) is expected
+
+    def test_computed_boolean_as_string(self):
+        assert self._eval("STR(1 = 1)").value == "true"
+        assert self._eval("xsd:string(1 = 2)").value == "false"
 
 
 class TestLogicalExpressions:
