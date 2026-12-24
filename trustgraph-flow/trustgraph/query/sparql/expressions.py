@@ -205,8 +205,7 @@ def _eval_relational(node, solution):
     if left is None or right is None:
         return False
 
-    left_cmp = _comparable_value(left)
-    right_cmp = _comparable_value(right)
+    left_cmp, right_cmp = _comparable_pair(left, right)
 
     ops = {
         "=": operator.eq, "==": operator.eq,
@@ -221,7 +220,7 @@ def _eval_relational(node, solution):
         items = node.other if isinstance(node.other, list) else [node.other]
         for item in items:
             other_val = evaluate_expression(item, solution)
-            if _comparable_value(left) == _comparable_value(other_val):
+            if _values_equal(left, other_val):
                 return True
         return False
 
@@ -229,7 +228,7 @@ def _eval_relational(node, solution):
         items = node.other if isinstance(node.other, list) else [node.other]
         for item in items:
             other_val = evaluate_expression(item, solution)
-            if _comparable_value(left) == _comparable_value(other_val):
+            if _values_equal(left, other_val):
                 return False
         return True
 
@@ -653,7 +652,7 @@ def _eval_in(node, solution):
     val = evaluate_expression(node.expr, solution)
     for item in node.other:
         other = evaluate_expression(item, solution)
-        if _comparable_value(val) == _comparable_value(other):
+        if _values_equal(val, other):
             return True
     return False
 
@@ -752,6 +751,47 @@ def _to_datetime(val):
     except ValueError:
         pass
     return None
+
+
+def _as_instant(val):
+    """
+    The point in time of an xsd:dateTime literal, or None.
+
+    A dateTime without a timezone is read as UTC.
+    """
+    if not (
+        isinstance(val, Term) and val.type == LITERAL
+        and val.datatype == "http://www.w3.org/2001/XMLSchema#dateTime"
+    ):
+        return None
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f"):
+        for zone in ("", "%z"):
+            try:
+                parsed = datetime.strptime(val.value.strip(), fmt + zone)
+            except ValueError:
+                continue
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed
+    return None
+
+
+def _comparable_pair(left, right):
+    """
+    Convert two values to forms that can be compared with each other.
+
+    One point in time has several spellings, so two dateTimes are compared
+    by value when both can be read.
+    """
+    pair = _as_instant(left), _as_instant(right)
+    if None not in pair:
+        return pair
+    return _comparable_value(left), _comparable_value(right)
+
+
+def _values_equal(left, right):
+    left_cmp, right_cmp = _comparable_pair(left, right)
+    return left_cmp == right_cmp
 
 
 def _comparable_value(val):

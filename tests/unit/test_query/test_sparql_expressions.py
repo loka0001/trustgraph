@@ -8,6 +8,7 @@ from trustgraph.query.sparql.expressions import (
     evaluate_expression, _effective_boolean, _to_string, _to_numeric,
     _comparable_value,
 )
+from trustgraph.query.sparql.parser import parse_sparql
 
 
 # --- Helpers ---
@@ -108,6 +109,39 @@ class TestRelationalExpressions:
         from rdflib import Literal
         expr = self._make_relational(Variable("x"), "=", Literal("a"))
         assert evaluate_expression(expr, {}) is False
+
+
+class TestCompareByValue:
+    """DateTimes are compared by value, not by spelling."""
+
+    def _eval(self, expression, **solution):
+        query = parse_sparql(
+            f"PREFIX xsd: <{XSD}> "
+            f"SELECT ?r WHERE {{ BIND({expression} AS ?r) }}"
+        )
+        node = query.algebra
+        while node.name != "Extend":
+            node = node.p
+        return evaluate_expression(node.expr, solution)
+
+    @pytest.mark.parametrize("left,op,right,expected", [
+        ("2024-01-01T00:00:00Z", "=", "2024-01-01T02:00:00+02:00", True),
+        ("2024-01-01T01:00:00Z", "<", "2024-01-01T02:00:00+02:00", False),
+        ("2024-01-01T01:00:00Z", ">", "2024-01-01T02:00:00+02:00", True),
+        ("2024-01-01T00:00:00Z", "=", "2024-01-01T00:00:00.0Z", True),
+        ("2024-01-01T00:00:00", "=", "2024-01-01T00:00:00Z", True),
+        ("2024-01-01T00:00:00.5Z", ">", "2024-01-01T00:00:00Z", True),
+        ("not a date", "=", "not a date", True),
+    ])
+    def test_datetimes(self, left, op, right, expected):
+        assert self._eval(
+            f'"{left}"^^xsd:dateTime {op} "{right}"^^xsd:dateTime'
+        ) is expected
+
+    def test_datetime_against_untyped_text(self):
+        x = lit("2024-03-15T10:00:00Z", datatype=XSD + "dateTime")
+        assert self._eval('?x >= "2024-03-15"', x=x) is True
+        assert self._eval('?x < "2024-03-15"', x=x) is False
 
 
 class TestLogicalExpressions:
