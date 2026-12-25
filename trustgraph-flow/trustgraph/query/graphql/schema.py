@@ -23,6 +23,27 @@ QueryCallback = Callable[
 ]
 
 
+# Rows hold text: str(True) gives "True", CSV imports keep the source spelling
+_BOOLEAN_TEXT = {"true": True, "1": True, "false": False, "0": False}
+
+
+def _read_booleans(row: Dict[str, Any], row_schema) -> Dict[str, Any]:
+    """Return the row with the text of its boolean fields turned into bools.
+
+    GraphQL parses numbers from text but refuses any text for a Boolean.
+    Text that is not a known boolean is left as it is, so GraphQL still
+    reports it.
+    """
+    converted = dict(row)
+    for field in row_schema.fields:
+        value = converted.get(field.name)
+        if field.type == "boolean" and isinstance(value, str):
+            converted[field.name] = _BOOLEAN_TEXT.get(
+                value.strip().lower(), value
+            )
+    return converted
+
+
 class GraphQLSchemaBuilder:
     """
     Builds GraphQL schemas from RowSchema definitions.
@@ -243,7 +264,9 @@ class GraphQLSchemaBuilder:
             # Convert to GraphQL types
             graphql_results = []
             for row in results:
-                graphql_obj = graphql_type(**row)
+                graphql_obj = graphql_type(
+                    **_read_booleans(row, row_schema)
+                )
                 graphql_results.append(graphql_obj)
 
             return graphql_results
