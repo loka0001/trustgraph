@@ -63,6 +63,26 @@ def _parse_sort_value(value: Any, field_type: str) -> Optional[Any]:
     return str(value)
 
 
+def _field_types(row_schema: Optional[RowSchema]) -> Dict[str, str]:
+    """Map each field name in the schema to its type."""
+    fields = getattr(row_schema, "fields", None) or []
+    return {field.name: field.type for field in fields}
+
+
+def _values_equal(row_value: Any, filter_value: Any, field_type: str) -> bool:
+    """Compare a stored row value with a filter value.
+
+    Rows hold text, so a float field can store 10 as "10", "10.0" or "10.00".
+    Float fields are compared as numbers, everything else as text.
+    """
+    if field_type == "float":
+        try:
+            return float(row_value) == float(filter_value)
+        except (ValueError, TypeError):
+            pass
+    return str(row_value) == str(filter_value)
+
+
 def _sort_results(
     results: List[Dict[str, Any]],
     row_schema: Optional[RowSchema],
@@ -293,12 +313,21 @@ class Processor(FlowProcessor):
         For exact match queries, we need a filter on an indexed field.
         """
         index_names = self.get_index_names(schema)
+        field_types = _field_types(schema)
 
         # Look for an exact match filter on an indexed field
         for index_name in index_names:
+            # The index holds the text of the value, and the same float can be
+            # written in several ways, so float fields need the scan
+            if field_types.get(index_name) == "float":
+                continue
             if index_name in filters:
                 value = filters[index_name]
                 if value == "" or value is None:
+                    continue
+                # A list belongs to an 'in' filter on another field, whose
+                # key happens to spell this field's name
+                if isinstance(value, list):
                     continue
                 # Single field index -> single element list
                 index_value = [str(value)]
@@ -377,8 +406,17 @@ class Processor(FlowProcessor):
                 logger.warning(f"Schema {schema_name} has no indexes")
                 return []
 
-            # Query using the first index (arbitrary choice for scan)
-            primary_index = index_names[0]
+            # Rows are only written to an index they have a value for. Scan the
+            # index of a filtered float field, so no matching row is missed;
+            # otherwise use the first index (arbitrary choice for scan)
+            field_types = _field_types(row_schema)
+            primary_index = next(
+                (
+                    name for name in index_names
+                    if name in filters and field_types.get(name) == "float"
+                ),
+                index_names[0],
+            )
 
             query = f"""
             SELECT data, source FROM {safe_keyspace}.rows
@@ -426,6 +464,8 @@ class Processor(FlowProcessor):
         row_schema: RowSchema
     ) -> bool:
         """Check if a row matches the given filters."""
+        field_types = _field_types(row_schema)
+
         for filter_key, filter_value in filters.items():
             if filter_value is None:
                 continue
@@ -434,25 +474,31 @@ class Processor(FlowProcessor):
             # multi-token operators like 'not_in' are checked before 'in')
             field_name = filter_key
             operator = 'eq'
-            for op in (
-                'not_in', 'startsWith', 'endsWith', 'contains',
-                'gte', 'lte', 'gt', 'lt', 'in', 'not',
-            ):
-                suffix = f'_{op}'
-                if filter_key.endswith(suffix):
-                    if len(filter_key) > len(suffix):
-                        field_name = filter_key[:-len(suffix)]
-                        operator = op
-                    break
+            # A key that is itself a field name is an equality filter, even if
+            # it ends like an operator (check_in, opt_in). Equality never takes
+            # a list, so a list still means 'in' on the shorter name.
+            if filter_key not in field_types or isinstance(filter_value, list):
+                for op in (
+                    'not_in', 'startsWith', 'endsWith', 'contains',
+                    'gte', 'lte', 'gt', 'lt', 'in', 'not',
+                ):
+                    suffix = f'_{op}'
+                    if filter_key.endswith(suffix):
+                        if len(filter_key) > len(suffix):
+                            field_name = filter_key[:-len(suffix)]
+                            operator = op
+                        break
 
             row_value = row_dict.get(field_name)
             if row_value is None:
                 return False
 
+            field_type = field_types.get(field_name, "string")
+
             # Convert types for comparison
             try:
                 if operator == 'eq':
-                    if str(row_value) != str(filter_value):
+                    if not _values_equal(row_value, filter_value, field_type):
                         return False
                 elif operator == 'gt':
                     if float(row_value) <= float(filter_value):
@@ -470,10 +516,13 @@ class Processor(FlowProcessor):
                     if str(filter_value) not in str(row_value):
                         return False
                 elif operator == 'in':
-                    if str(row_value) not in [str(v) for v in filter_value]:
+                    if not any(
+                        _values_equal(row_value, v, field_type)
+                        for v in filter_value
+                    ):
                         return False
                 elif operator == 'not':
-                    if str(row_value) == str(filter_value):
+                    if _values_equal(row_value, filter_value, field_type):
                         return False
                 elif operator == 'startsWith':
                     if not str(row_value).startswith(str(filter_value)):
@@ -482,7 +531,10 @@ class Processor(FlowProcessor):
                     if not str(row_value).endswith(str(filter_value)):
                         return False
                 elif operator == 'not_in':
-                    if str(row_value) in [str(v) for v in filter_value]:
+                    if any(
+                        _values_equal(row_value, v, field_type)
+                        for v in filter_value
+                    ):
                         return False
             except (ValueError, TypeError):
                 return False

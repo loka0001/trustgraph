@@ -604,6 +604,79 @@ class TestFilterMatching:
         assert processor._matches_filters({"_not_in": "raw"}, {"_not_in": "other"}, schema) is False
 
 
+    @pytest.mark.parametrize("filters, expected", [
+        ({"check_in": "2026-12-24"}, True),
+        ({"check_in": "2026-12-25"}, False),
+        ({"check_in_not": "2026-12-24"}, False),
+        ({"check_in_startsWith": "2026-12"}, True),
+        ({"check_in_in": ["2026-12-24"]}, True),
+        ({"nights_gt": 5}, False),
+        ({"nights_gt": 1}, True),
+    ])
+    def test_matches_filters_field_name_ending_like_an_operator(self, filters, expected):
+        """A field called check_in is not the 'in' operator on a field called check"""
+        processor = MagicMock()
+        processor._matches_filters = Processor._matches_filters.__get__(processor, Processor)
+
+        schema = RowSchema(name="stays", fields=[
+            Field(name="check_in", type="string"),
+            Field(name="nights", type="integer"),
+        ])
+        row = {"check_in": "2026-12-24", "nights": "2"}
+
+        assert processor._matches_filters(row, filters, schema) is expected
+
+    def test_matches_filters_list_value_still_means_in(self):
+        """With fields check and check_in, a list belongs to the 'in' filter on check"""
+        processor = MagicMock()
+        processor._matches_filters = Processor._matches_filters.__get__(processor, Processor)
+
+        schema = RowSchema(name="stays", fields=[
+            Field(name="check", type="string"),
+            Field(name="check_in", type="string"),
+        ])
+        row = {"check": "ok", "check_in": "monday"}
+
+        assert processor._matches_filters(row, {"check_in": ["ok"]}, schema) is True
+        assert processor._matches_filters(row, {"check_in": "monday"}, schema) is True
+        assert processor._matches_filters(row, {"check_in": "ok"}, schema) is False
+
+    @pytest.mark.parametrize("stored", ["10", "10.0", "10.00", "1e1"])
+    def test_matches_filters_float_equality_is_numeric(self, stored):
+        """GraphQL gives the filter as 10.0, however the row spells it"""
+        processor = MagicMock()
+        processor._matches_filters = Processor._matches_filters.__get__(processor, Processor)
+
+        schema = RowSchema(name="test", fields=[Field(name="price", type="float")])
+        row = {"price": stored}
+
+        assert processor._matches_filters(row, {"price": 10.0}, schema) is True
+        assert processor._matches_filters(row, {"price": 10.5}, schema) is False
+        assert processor._matches_filters(row, {"price_in": [9.0, 10.0]}, schema) is True
+        assert processor._matches_filters(row, {"price_not": 10.0}, schema) is False
+        assert processor._matches_filters(row, {"price_not_in": [10.0]}, schema) is False
+
+    def test_matches_filters_float_field_with_unreadable_value(self):
+        """A value that is not a number is different from every number"""
+        processor = MagicMock()
+        processor._matches_filters = Processor._matches_filters.__get__(processor, Processor)
+
+        schema = RowSchema(name="test", fields=[Field(name="price", type="float")])
+        row = {"price": "n/a"}
+
+        assert processor._matches_filters(row, {"price": 10.0}, schema) is False
+        assert processor._matches_filters(row, {"price_not": 10.0}, schema) is True
+
+    def test_matches_filters_string_equality_stays_textual(self):
+        """Codes such as 010 and 10 are different strings"""
+        processor = MagicMock()
+        processor._matches_filters = Processor._matches_filters.__get__(processor, Processor)
+
+        schema = RowSchema(name="test", fields=[Field(name="code", type="string")])
+
+        assert processor._matches_filters({"code": "010"}, {"code": "10"}, schema) is False
+
+
 class TestIndexedFieldFiltering:
     """Test that only indexed or primary key fields can be directly filtered"""
 
@@ -907,3 +980,36 @@ class TestOrderByAndLimit:
 
         assert mock_scan.call_args.kwargs["limit"] == 2
         assert len(scan_results) == 2
+
+    @pytest.mark.asyncio
+    @patch('trustgraph.query.rows.cassandra.service.async_scan', new_callable=AsyncMock)
+    @patch('trustgraph.query.rows.cassandra.service.async_execute_paged', new_callable=AsyncMock)
+    async def test_indexed_float_equality_scans_that_index(self, mock_paged, mock_scan):
+        """The index stores "10", the filter arrives as 10.0, so a lookup finds nothing."""
+        processor = self._make_processor()
+        schema = RowSchema(
+            name="products",
+            fields=[
+                Field(name="category", type="string", indexed=True),
+                Field(name="price", type="float", indexed=True),
+            ],
+        )
+        # No category, so this row is only written to the price index
+        rows = {"category": [], "price": [self._make_row({"price": "10"})]}
+
+        async def fake_scan(session, query, params, row_filter=None, limit=None):
+            return [r for r in rows[params[2]] if row_filter(r)]
+
+        mock_paged.return_value = [[]]
+        mock_scan.side_effect = fake_scan
+
+        results = await processor.query_cassandra(
+            workspace="test_workspace",
+            collection="test_collection",
+            schema_name="products",
+            row_schema=schema,
+            filters={"price": 10.0},
+            limit=10,
+        )
+
+        assert results == [{"price": "10"}]
