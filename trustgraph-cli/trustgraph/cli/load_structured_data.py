@@ -348,6 +348,32 @@ def _csv_has_header(options):
     return options.get('header', True)
 
 
+def _extract_json_path(data, path):
+    """Follow a simple JSONPath such as ``$.data.items`` or ``$.items[*]``.
+
+    Only object keys are supported, with an optional ``[*]`` at the end.
+    A path that leads nowhere is an error: carrying on with the whole
+    document would import it as one empty row.
+    """
+    keys = path.strip()
+    if keys.endswith('[*]'):
+        keys = keys[:-3]
+    if keys.startswith('$'):
+        keys = keys[1:]
+    keys = keys.lstrip('.')
+
+    # A key can contain a dot itself
+    if isinstance(data, dict) and keys in data:
+        return data[keys]
+
+    for key in keys.split('.') if keys else []:
+        if not isinstance(data, dict) or key not in data:
+            raise ValueError(f"root_path '{path}' not found in JSON data")
+        data = data[key]
+
+    return data
+
+
 def _parse_data_by_format(raw_data, format_info, sample_size=None):
     """Parse raw data into records based on format (CSV/JSON/XML)"""
     format_type = format_info.get('type', 'csv').lower()
@@ -393,10 +419,7 @@ def _parse_data_by_format(raw_data, format_info, sample_size=None):
                 # Handle single object or extract array from root path
                 root_path = format_info.get('options', {}).get('root_path')
                 if root_path:
-                    # Simple JSONPath-like extraction (basic implementation)
-                    if root_path.startswith('$.'):
-                        key = root_path[2:]
-                        data = data.get(key, data)
+                    data = _extract_json_path(data, root_path)
                 
                 if isinstance(data, list):
                     parsed_records = data[:sample_size] if sample_size else data
@@ -434,6 +457,10 @@ def _parse_data_by_format(raw_data, format_info, sample_size=None):
             if xpath_expr.startswith('/ROOT/'):
                 # Remove /ROOT/ prefix since we're already at the root
                 xpath_expr = xpath_expr[6:]
+            elif xpath_expr.startswith(f'/{root.tag}/'):
+                # An absolute path starts with the root element, which is
+                # where the search already is
+                xpath_expr = '.' + xpath_expr[len(root.tag) + 1:]
             elif xpath_expr.startswith('/'):
                 # Convert absolute path to relative by removing leading /
                 xpath_expr = '.' + xpath_expr
